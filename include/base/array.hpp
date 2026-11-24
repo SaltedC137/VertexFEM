@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <ranges>
 #include <string>
 #include <thread>
@@ -55,6 +56,18 @@ concept ArrayElement = DeviceCopyable<T>;
 template <ArrayElement T> class Array;
 template <ArrayElement T> class Matrix;
 template <ArrayElement T> class Tensor;
+
+template <typename I>
+using permute_index_t =
+    std::remove_cvref_t<decltype(std::declval<const I &>()[0])>;
+
+template <typename I>
+concept PermutationIndices =
+    requires(const I &idx) {
+      { idx.size() } -> std::integral;
+    } && std::signed_integral<permute_index_t<I>> &&
+    (std::same_as<I, Array<permute_index_t<I>>> ||
+     std::ranges::contiguous_range<const I>);
 
 struct alignas(64) GuardCounter {
   std::atomic<int> value{0};
@@ -1819,6 +1832,129 @@ public:
     }
     auto result = std::ranges::unique(s);
     size_       = static_cast<int>(result.begin() - s.begin());
+  }
+
+  void partialSum() {
+    if (size_ <= 1) {
+      return;
+    }
+    if (!ensureNoActiveGuards("partialSum")) {
+      return;
+    }
+    if (isUnintialized()) [[unlikely]] {
+      vfemError("Array::partialSum: uninitialized array");
+      return;
+    }
+    auto s = mutableView();
+    if (s.empty()) [[unlikely]] {
+      std::partial_sum(s.begin(), s.end(), s.begin());
+    }
+  }
+
+  void abs()
+    requires(!std::same_as<std::remove_cv_t<T>, bool> &&
+             (std::floating_point<T> || std::integral<T> ||
+              requires(const T &v) {
+                { v < T{} } -> std::convertible_to<bool>;
+                { -v } -> std::convertible_to<T>;
+              }))
+  {
+    if (!ensureNoActiveGuards("abs")) {
+      return;
+    }
+    if (isUnintialized()) [[unlikely]] {
+      vfemError("Array::abs: uninitialized array");
+      return;
+    }
+    if constexpr (std::unsigned_integral<T>) {
+      return;
+    } else {
+      T *p = acquireRW(MemorySide::HOST, size_, false);
+      if (p == nullptr) [[unlikely]] {
+        return;
+      }
+      for (int i = 0; i < size_; ++i) {
+        if constexpr (std::floating_point<T> || std::signed_integral<T>) {
+          p[i] = static_cast<T>(std::abs(p[i]));
+        } else {
+          const T v = p[i];
+          p[i]      = (v < T{}) ? static_cast<T>(-v) : v;
+        }
+      }
+    }
+  }
+
+  template <typename I>
+    requires PermutationIndices<I> && std::default_initializable<T>
+  void permuteInPlace(const I &indices) {
+    using Idx = permute_index_t<I>;
+    if (std::cmp_not_equal(indices.size(), size_)) [[unlikely]] {
+      vfemError("Array::permuteInPlace: indices size mismatch");
+      return;
+    }
+    if (size_ == 0 || !ensureNoActiveGuards("permuteInPlace")) {
+      return;
+    }
+    if (isUnintialized()) [[unlikely]] {
+      vfemError("Array::permuteInPlace: uninitialized array");
+      return;
+    }
+    const int n  = size_;
+    auto permute = [&](const Idx *__restrict__ p) {
+      if (p == nullptr) [[unlikely]] {
+        return;
+      }
+      if constexpr (std::same_as<Idx, T>) {
+        const T *base = memory_.rawHostPtr();
+        if (base != nullptr && std::less<>{}(p, base + capacity()) &&
+            std::less<>{}(base, p + n)) [[unlikely]] {
+          vfemError("Array::permuteInPlace: indices alias this array");
+          return;
+        }
+      }
+      if (static_cast<long long>(n) - 1 > std::numeric_limits<Idx>::max())
+          [[unlikely]] {
+        vfemError("Array::permuteInPlace: index type too narrow");
+        return;
+      }
+      using U = std::make_unsigned_t<Idx>;
+      std::vector<std::uint64_t> seen((static_cast<std::size_t>(n) + 63U) >>
+                                      6U);
+      for (int i = 0; i < n; ++i) {
+        const U k = static_cast<U>(p[i]);
+        if (k >= static_cast<U>(n) || ((seen[k >> 6U] >> (k & 63U)) & 1U) != 0U)
+            [[unlikely]] {
+          vfemError(
+              "Array::permuteInPlace: indices is not a permutation of [0, n)");
+          return;
+        }
+        seen[k >> 6U] |= std::uint64_t{1} << (k & 63U);
+      }
+      auto scratch =
+          std::make_unique_for_overwrite<T[]>(static_cast<std::size_t>(n));
+      T *__restrict__ a = acquireRW(MemorySide::HOST, n, false);
+      if (a == nullptr) [[unlikely]] {
+        return;
+      }
+      std::memcpy(scratch.get(), a, static_cast<std::size_t>(n) * sizeof(T));
+      const T *__restrict__ src = scratch.get();
+// #ifdef VFEM_USE_OPENMP
+// #pragma omp parallel for simd schedule(static) if (n >= (1 << 16))
+// #endif
+      for (int i = 0; i < n; ++i) {
+        a[i] = src[p[i]];
+      }
+    };
+    if constexpr (std::same_as<I, Array<Idx>>) {
+      if (indices.isUnintialized()) [[unlikely]] {
+        vfemError("Array::permuteInPlace: uninitialized indices");
+        return;
+      }
+      auto g = indices.hostRead();
+      permute(g.data());
+    } else {
+      permute(std::ranges::data(indices));
+    }
   }
 };
 
