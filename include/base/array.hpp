@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -1938,9 +1939,9 @@ public:
       }
       std::memcpy(scratch.get(), a, static_cast<std::size_t>(n) * sizeof(T));
       const T *__restrict__ src = scratch.get();
-// #ifdef VFEM_USE_OPENMP
-// #pragma omp parallel for simd schedule(static) if (n >= (1 << 16))
-// #endif
+      // #ifdef VFEM_USE_OPENMP
+      // #pragma omp parallel for simd schedule(static) if (n >= (1 << 16))
+      // #endif
       for (int i = 0; i < n; ++i) {
         a[i] = src[p[i]];
       }
@@ -1956,11 +1957,33 @@ public:
       permute(std::ranges::data(indices));
     }
   }
+
+  template <typename I>
+    requires requires(const I &idx, int i) { idx[i]; }
+  void permute(const I &indices) {
+    if (size_ <= 1) {
+      return;
+    }
+    std::vector<int> copy(static_cast<std::size_t>(size_));
+    for (int i = 0; i < size_; ++i) {
+      copy[i] = static_cast<int>(indices[i]);
+    }
+    permuteInPlace(copy);
+  }
+
+  template <typename I>
+    requires PermutationIndices<I> && std::default_initializable<T>
+  void permute(const I &indices) {
+    permuteInPlace(indices);
+  }
+
+  [[nodiscard]] bool ownsData() const noexcept { return memory_.ownsHostPtr(); }
 };
 
 template <ArrayElement T> void swap(Array<T> &a, Array<T> &b) noexcept {
   a.swap(b);
 }
+
 template <ArrayElement T>
 void swap(Matrix<T> & /*a*/, Matrix<T> & /*b*/) noexcept {}
 template <ArrayElement T>
@@ -1969,7 +1992,27 @@ template <typename T>
 void swap(BlockArray<T> & /*a*/, BlockArray<T> & /*b*/) noexcept {}
 
 template <ArrayElement T> class Matrix {
+
+  Array<T> data_;
+  int cols{0};
+  int rows{0};
+
+  static bool validShape(int rows, int cols) noexcept {
+    return rows >= 0 && cols >= 0 &&
+           (rows == 0 || cols <= std::numeric_limits<int>::max() / rows);
+  }
+
 public:
+  using value_type      = T;
+  using size_type       = std::size_t;
+  using difference_type = std::ptrdiff_t;
+  using reference       = T &;
+  using const_reference = const T &;
+  using pointer         = T *;
+  using const_pointer   = const T *;
+
+  Matrix() noexcept     = default;
+  
 private:
 };
 
