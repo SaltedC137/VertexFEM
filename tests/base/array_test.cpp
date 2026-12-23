@@ -561,6 +561,82 @@ void testSortUniqueSwapAndConcurrency() {
   CHECK_EQ(shared_const.sum(), 36);
 }
 
+void testPermuteRangesAndMatrix() {
+  Array<int> values{10, 20, 30};
+  const std::vector<int> vector_indices{2, 0, 1};
+  values.permute(vector_indices);
+  CHECK_EQ(values[0], 30);
+  CHECK_EQ(values[1], 10);
+  CHECK_EQ(values[2], 20);
+
+  const std::deque<int> deque_indices{1, 2, 0};
+  values.permute(deque_indices);
+  CHECK_EQ(values[0], 10);
+  CHECK_EQ(values[1], 20);
+  CHECK_EQ(values[2], 30);
+
+  {
+    ErrorActionGuard guard(ErrorAction::Ignore);
+    values.permute(std::vector<int>{0, 1});
+    CHECK_EQ(values[0], 10);
+    CHECK_EQ(values[1], 20);
+    CHECK_EQ(values[2], 30);
+  }
+
+  Matrix<int> matrix(2, 3);
+  matrix(0, 0) = 1;
+  matrix(1, 0) = 2;
+  matrix(0, 1) = 3;
+  matrix(1, 1) = 4;
+  matrix(0, 2) = 5;
+  matrix(1, 2) = 6;
+  CHECK_EQ(matrix.rows(), 2);
+  CHECK_EQ(matrix.cols(), 3);
+  CHECK_EQ(matrix.height(), 2);
+  CHECK_EQ(matrix.width(), 3);
+  CHECK_EQ(matrix.size(), 6);
+  CHECK_EQ(matrix(1, 2), 6);
+  CHECK_EQ(matrix.getData()[0], 1);
+  CHECK_EQ(matrix.getData()[1], 2);
+
+  Matrix<int> copied(matrix);
+  CHECK_EQ(copied(0, 2), 5);
+  Matrix<int> copy_assigned;
+  copy_assigned = copied;
+  CHECK_EQ(copy_assigned(1, 2), 6);
+  Matrix<int> moved(std::move(copied));
+  CHECK_EQ(moved(1, 1), 4);
+  CHECK(copied.empty());
+  Matrix<int> move_assigned;
+  move_assigned = std::move(copy_assigned);
+  CHECK_EQ(move_assigned(0, 1), 3);
+  CHECK(copy_assigned.empty());
+
+  Matrix<int> swapped(1, 1);
+  swapped(0, 0) = 9;
+  swap(swapped, move_assigned);
+  CHECK_EQ(swapped.rows(), 2);
+  CHECK_EQ(swapped(0, 0), 1);
+  CHECK_EQ(move_assigned(0, 0), 9);
+  CHECK(swapped.ownsData());
+
+  {
+    auto read = swapped.hostRead();
+    ErrorActionGuard guard(ErrorAction::Ignore);
+    swapped.setSize(3, 3);
+    CHECK_EQ(swapped.rows(), 2);
+    CHECK_EQ(swapped.cols(), 3);
+    CHECK_EQ(read[0], 1);
+  }
+
+  int external_data[] = {7, 8, 9, 10};
+  Matrix<int> external(external_data, 2, 2);
+  CHECK(!external.ownsData());
+  CHECK_EQ(external(1, 1), 10);
+  external(0, 1) = 11;
+  CHECK_EQ(external_data[2], 11);
+}
+
 } // namespace
 
 int main() {
@@ -576,5 +652,6 @@ int main() {
   testPredicatesAndStats();
   testEraseMethods();
   testSortUniqueSwapAndConcurrency();
+  testPermuteRangesAndMatrix();
   return 0;
 }

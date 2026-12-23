@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
-#include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -391,6 +390,7 @@ public:
 
 private:
   template <ArrayElement> friend class Array;
+  template <ArrayElement> friend class Matrix;
   template <ArrayElement, MemorySide, AccessMode> friend class AccessGuard;
 
   std::shared_ptr<GuardCounter> ensureGuardCounter() const {
@@ -1959,8 +1959,15 @@ public:
   }
 
   template <typename I>
-    requires requires(const I &idx, int i) { idx[i]; }
+    requires(!PermutationIndices<I>) && requires(const I &idx) {
+      { idx.size() } -> std::integral;
+      { idx[0] } -> std::convertible_to<int>;
+    }
   void permute(const I &indices) {
+    if (std::cmp_not_equal(indices.size(), size_)) [[unlikely]] {
+      vfemError("Array::permute: indices size mismatch");
+      return;
+    }
     if (size_ <= 1) {
       return;
     }
@@ -1977,7 +1984,9 @@ public:
     permuteInPlace(indices);
   }
 
-  [[nodiscard]] bool ownsData() const noexcept { return memory_.ownsHostPtr(); }
+  [[nodiscard]] bool ownsData() const noexcept {
+    return memory_.ownsHostPtr() || memory_.ownsDevicePtr();
+  }
 };
 
 template <ArrayElement T> void swap(Array<T> &a, Array<T> &b) noexcept {
@@ -1985,7 +1994,9 @@ template <ArrayElement T> void swap(Array<T> &a, Array<T> &b) noexcept {
 }
 
 template <ArrayElement T>
-void swap(Matrix<T> & /*a*/, Matrix<T> & /*b*/) noexcept {}
+void swap(Matrix<T> &a, Matrix<T> &b) noexcept {
+  a.swap(b);
+}
 template <ArrayElement T>
 void swap(Tensor<T> & /*a*/, Tensor<T> & /*b*/) noexcept {}
 template <typename T>
@@ -1994,8 +2005,8 @@ void swap(BlockArray<T> & /*a*/, BlockArray<T> & /*b*/) noexcept {}
 template <ArrayElement T> class Matrix {
 
   Array<T> data_;
-  int cols{0};
-  int rows{0};
+  int cols_{0};
+  int rows_{0};
 
   static bool validShape(int rows, int cols) noexcept {
     return rows >= 0 && cols >= 0 &&
@@ -2012,8 +2023,141 @@ public:
   using const_pointer   = const T *;
 
   Matrix() noexcept     = default;
-  
-private:
+
+  explicit Matrix(int s) { setSize(s, s); }
+  Matrix(int rows, int cols) { setSize(rows, cols); }
+  Matrix(int rows, int cols, MemType mt) { setSize(rows, cols, mt); }
+
+  Matrix(T *data, int rows, int cols, MemType mt = MemType::HOST,
+         bool own = false) {
+    useExternalData(data, rows, cols, mt, own);
+  }
+
+  Matrix(const Matrix &other) : data_(other.data_) {
+    if (other.data_.size() == 0 || data_.size() == other.data_.size())
+        [[likely]] {
+      rows_ = other.rows_;
+      cols_ = other.cols_;
+    }
+  }
+
+  Matrix(Matrix &&other) noexcept
+      : data_(std::move(other.data_)), cols_(other.cols_), rows_(other.rows_) {
+    other.rows_ = 0;
+    other.cols_ = 0;
+  }
+
+  Matrix &operator=(const Matrix &other) {
+    if (this != &other) {
+      if (!data_.ensureNoActiveGuards("Matrix::operator=(const Matrix&)")) {
+        return *this;
+      }
+      Matrix tmp(other);
+      if (tmp.data_.size() != other.data_.size()) {
+        return *this;
+      }
+      data_.swap(tmp.data_);
+      std::swap(rows_, tmp.rows_);
+      std::swap(cols_, tmp.cols_);
+    }
+    return *this;
+  }
+
+  Matrix &operator=(Matrix &&other) {
+    if (this != &other) {
+      if (!data_.ensureNoActiveGuards("Matrix::operator=(Matrix&&)") ||
+          !other.data_.ensureNoActiveGuards(
+              "Matrix::operator=(Matrix&&) source")) {
+        return *this;
+      }
+      data_       = std::move(other.data_);
+      rows_       = other.rows_;
+      cols_       = other.cols_;
+      other.rows_ = 0;
+      other.cols_ = 0;
+    }
+    return *this;
+  }
+
+  void setSize(int rows, int cols, MemType mt = MemType::HOST) {
+    if (!validShape(rows, cols)) [[unlikely]] {
+      vfemError("Matrix::setSize: invalid shape or size overflow");
+      return;
+    }
+    if (!data_.ensureNoActiveGuards("Matrix::setSize")) {
+      return;
+    }
+    const int total = rows * cols;
+    data_.resize(total, mt);
+    if (data_.size() != total) [[unlikely]] {
+      return;
+    }
+    rows_ = rows;
+    cols_ = cols;
+  }
+
+  void useExternalData(T *d, int rows, int cols, MemType mt = MemType::HOST,
+                       bool own = false) {
+    if (!validShape(rows, cols)) [[unlikely]] {
+      vfemError("Matrix::useExternalData: invalid shape");
+      return;
+    }
+    if (!data_.ensureNoActiveGuards("Matrix::useExternalData")) {
+      return;
+    }
+    const int total = rows * cols;
+    Array<T> replacement(d, total, mt, own);
+    if (replacement.size() != total) [[unlikely]] {
+      return;
+    }
+    data_ = std::move(replacement);
+    rows_ = rows;
+    cols_ = cols;
+  }
+
+  [[nodiscard]] int rows() const noexcept { return rows_; }
+  [[nodiscard]] int cols() const noexcept { return cols_; }
+  [[nodiscard]] int height() const noexcept { return rows_; }
+  [[nodiscard]] int width() const noexcept { return cols_; }
+  [[nodiscard]] int size() const noexcept { return data_.size(); }
+  [[nodiscard]] int capacity() const noexcept { return data_.capacity(); }
+  [[nodiscard]] bool empty() const noexcept { return data_.empty(); }
+  [[nodiscard]] std::size_t memoryUsage() const noexcept {
+    return data_.memoryUsage();
+  }
+
+  [[nodiscard]] T *getData() { return data_.getData(); }
+  [[nodiscard]] const T *getData() const { return data_.getData(); }
+
+  [[nodiscard]] auto hostRead() const { return data_.hostRead(); }
+  [[nodiscard]] auto hostWrite() { return data_.hostWrite(); }
+  [[nodiscard]] auto hostRW() { return data_.hostRW(); }
+  [[nodiscard]] auto deviceRead() const { return data_.deviceRead(); }
+  [[nodiscard]] auto deviceWrite() { return data_.deviceWrite(); }
+  [[nodiscard]] auto deviceRW() { return data_.deviceRW(); }
+
+  T &operator()(int row, int col) {
+    VFEM_HOT_ASSERT(row >= 0 && row < rows_ && col >= 0 && col < cols_,
+                    "Matrix::operator(): OOB");
+    return data_[row + col * rows_];
+  }
+
+  const T &operator()(int row, int col) const {
+    VFEM_HOT_ASSERT(row >= 0 && row < rows_ && col >= 0 && col < cols_,
+                    "Matrix::operator(): OOB");
+    return data_[row + col * rows_];
+  }
+
+  void swap(Matrix &other) noexcept {
+    if (this == &other) {
+      return;
+    }
+    data_.swap(other.data_);
+    std::swap(rows_, other.rows_);
+    std::swap(cols_, other.cols_);
+  }
+
+  [[nodiscard]] bool ownsData() const noexcept { return data_.ownsData(); }
 };
 
 template <ArrayElement T> class Tensor {
